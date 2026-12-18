@@ -33,8 +33,14 @@ def chat(psid, limit=30):
     return [("Jack" if p else "Customer", t) for p, t in reversed(rows)]
 
 
+def last_customer_ts(psid):
+    with closing(db()) as con:
+        row = con.execute("SELECT MAX(ts) FROM messages WHERE psid=? AND from_page=0", (psid,)).fetchone()
+    return row[0] if row and row[0] else 0
+
+
 def jack_has_replied(psid) -> bool:
-    """True if a human page reply exists (automatic replies are recorded with from_page=2)."""
+    """True if a human page reply exists (Page auto-replies are from_page=2, the bot's own 3)."""
     with closing(db()) as con:
         return con.execute("SELECT 1 FROM messages WHERE psid=? AND from_page=1", (psid,)).fetchone() is not None
 

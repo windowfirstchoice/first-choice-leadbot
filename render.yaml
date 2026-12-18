@@ -34,3 +34,5 @@ services:
         sync: false
       - key: GMAIL_APP_PASSWORD
         sync: false
+      - key: BOT_REPLIES          # "on" lets the bot reply on Messenger itself; /autoreply switches it too
+        value: "off"

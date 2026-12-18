@@ -16,7 +16,7 @@ def email_jack(subject: str, reply: str, customer_said: str = "") -> None:
     msg["Subject"] = subject
     body = reply
     if customer_said:
-        body += "\n\n\n----------\nWhat they said:\n" + customer_said
+        body += "\n\n\n----------\nThe chat so far:\n" + customer_said
     msg.set_content(body)
     with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=30) as s:
         s.login(config.GMAIL_ADDRESS, config.GMAIL_APP_PASSWORD)

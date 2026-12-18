@@ -1,18 +1,25 @@
-"""Web service: receives Facebook Page messages, emails Jack a ready-to-send reply for new leads.
+"""Web service: receives Facebook Page messages and handles new window-cleaning enquiries.
 
-Step 1 (now): nothing is sent to customers. Jack gets one email per new lead with the reply
-to copy into Messenger. Existing customers and chats Jack has already answered are left alone.
+Step 1: Jack gets one email per new lead with the reply to copy into Messenger.
+Step 2 (Jack, 2026-12-18, "auto-reply when it's sure"; on only when BOT_REPLIES is on):
+when the bot has a price and a day it sends the quote itself, collects the frequency, address
+and mobile, then emails Jack the booking with an Approve link. Anything else is emailed to Jack
+and the bot stops in that chat. Existing customers and chats Jack has answered are left alone.
 """
 import asyncio
+import hashlib
+import html
 import logging
+import secrets
 import time
 
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse
 
 from . import cleanround, config, meta, store
-from .compose import Lead, reply_only_text
-from .extract import extract
+from .compose import Lead, nice_day, reply_only_text
+from .convo import booking_email, confirmation, next_step
+from .extract import extract, read_followup
 from .pricing import quote_windows
 from .mailer import email_jack
 
@@ -90,9 +97,15 @@ async def receive(request: Request, tasks: BackgroundTasks):
             if not msg.get("mid"):
                 continue
             text = msg.get("text", "")
-            if msg.get("is_echo"):                       # sent by the Page (Jack or an automation)
+            if msg.get("is_echo"):                       # sent by the Page (Jack, the bot or an automation)
                 psid = ev["recipient"]["id"]
-                who = 2 if text.startswith(AUTO_REPLY_STARTS) else 1
+                if (str(msg.get("app_id", "")) == config.META_APP_ID
+                        or store.kv_get(_sent_key(psid, text))):
+                    who = 3                              # this bot
+                elif text.startswith(AUTO_REPLY_STARTS):
+                    who = 2                              # the Page's own automatic reply
+                else:
+                    who = 1                              # Jack himself
                 store.add_message(psid, msg["mid"], who, text)
             else:
                 psid = ev["sender"]["id"]
@@ -101,24 +114,68 @@ async def receive(request: Request, tasks: BackgroundTasks):
     return Response(status_code=200)
 
 
+LOCKS: dict[str, asyncio.Lock] = {}
+CONVO = ("quoted", "need_frequency", "need_address", "need_mobile")
+DONE = ("texted", "handed_to_jack", "ignored", "closed", "booked")
+STALLED_SECONDS = 3 * 3600     # said yes, then stopped answering: hand to Jack to chase
+
+
+def _sent_key(psid: str, text: str) -> str:
+    return "botsent:" + hashlib.sha256(f"{psid}|{(text or '').strip()}".encode()).hexdigest()[:24]
+
+
+def bot_on() -> bool:
+    v = store.kv_get("bot_replies")
+    return config.BOT_REPLIES if v is None else v == "on"
+
+
+async def bot_say(psid: str, text: str):
+    store.kv_set(_sent_key(psid, text), "1")          # so the echo isn't mistaken for Jack
+    mid = await asyncio.to_thread(meta.send_text, psid, text)
+    store.add_message(psid, mid or f"bot-{time.time()}", 3, text)
+
+
+async def hand_to_jack(psid: str, state: dict, reason: str):
+    chat = store.chat(psid)
+    said = "\n".join(f"{who}: {t}" for who, t in chat)
+    known = [f"{k}: {state[k]}" for k in ("name", "property", "address", "mobile", "frequency", "day_text")
+             if state.get(k)]
+    body = ("The bot has stopped in this chat, so please reply to them in Messenger.\n\n"
+            + "\n".join(known))
+    await asyncio.to_thread(email_jack, f"Needs you: {state.get('name') or 'a customer'} - {reason}",
+                            body, said)
+    store.set_lead(psid, "handed_to_jack", state)
+    _note(psid, "handed to Jack", reason=reason)
+
+
 async def handle_after_pause(psid: str, received_at: float):
     _note(psid, "received, waiting for more messages")
     await asyncio.sleep(DEBOUNCE_SECONDS)
+    if store.last_customer_ts(psid) > received_at:
+        return                                        # a newer message will be handled instead
+    lock = LOCKS.setdefault(psid, asyncio.Lock())
     try:
-        await handle_chat(psid)
+        async with lock:
+            await handle_chat(psid)
     except Exception as e:  # keep the webhook healthy; Jack still sees the chat in his inbox
         log.exception("lead %s: handling failed", _ref(psid))
         _note(psid, "error", error=f"{type(e).__name__}: {str(e)[:200]}")
 
 
 async def handle_chat(psid: str, force: bool = False):
-    status, _ = store.lead(psid)
-    if status in ("texted", "ignored"):
+    status, state = store.lead(psid)
+    if status in DONE:
         _note(psid, f"skipped: already {status}")
         return
     if store.jack_has_replied(psid):
+        if status in CONVO or status == "awaiting_approval":
+            store.set_lead(psid, "handed_to_jack", state)
         _note(psid, "skipped: Jack already replied in this chat")
         return
+    if status in CONVO:
+        return await continue_chat(psid, state)
+    if status == "awaiting_approval":
+        return await hand_to_jack(psid, state, "messaged again while the booking waits for you")
     chat = store.chat(psid)
     info = await asyncio.to_thread(extract, chat, await asyncio.to_thread(meta.first_name, psid))
     _note(psid, "read by Claude", kind=info.get("kind"), service=info.get("service"),
@@ -136,11 +193,45 @@ async def handle_chat(psid: str, force: bool = False):
         store.set_lead(psid, "waiting", {**info, "_first": started})
         _note(psid, "waiting for postcode/town or property type (emails anyway after 15 min)")
         return
-    text, subject = await build_reply(info, chat)
+    text, subject, convo = await build_reply(info, chat)
+    if bot_on() and convo["sure"]:
+        try:
+            await bot_say(psid, text)
+        except meta.SendError as e:
+            _note(psid, "bot could not send, emailing Jack instead", error=str(e))
+        else:
+            store.set_lead(psid, "quoted", {**info, **convo, "_first": started})
+            _note(psid, "bot sent the quote")
+            return
     customer_said = "\n".join(t for who, t in chat if who == "Customer")
     await asyncio.to_thread(email_jack, subject, text, customer_said)
     store.set_lead(psid, "texted", info)
     _note(psid, "emailed to Jack", subject_has_day="no day found" not in subject)
+
+
+async def continue_chat(psid: str, state: dict):
+    """After the bot's quote: work out the next question, or the booking, or hand to Jack."""
+    chat = store.chat(psid)
+    follow = await asyncio.to_thread(read_followup, chat)
+    _note(psid, "follow-up read by Claude", intent=follow.get("intent"),
+          has_address=bool(follow.get("address")), has_mobile=bool(follow.get("mobile")))
+    customer_text = " ".join(t for who, t in chat if who == "Customer")
+    step = next_step(state, follow, customer_text)
+    state = {**state, **step.updates}
+    if step.handover:
+        return await hand_to_jack(psid, state, step.handover)
+    try:
+        if step.say:
+            await bot_say(psid, step.say)
+    except meta.SendError as e:
+        return await hand_to_jack(psid, state, f"the bot couldn't send a message ({e})")
+    if step.book:
+        token = secrets.token_urlsafe(24)
+        store.kv_set(f"approve:{token}", psid)
+        subject, body = booking_email(state, f"{config.BASE_URL}/approve/{token}")
+        await asyncio.to_thread(email_jack, subject, body, "\n".join(f"{w}: {t}" for w, t in store.chat(psid)))
+    store.set_lead(psid, step.status, state)
+    _note(psid, f"bot step: {step.status}")
 
 
 async def build_reply(info: dict, chat) -> str:
@@ -155,7 +246,8 @@ async def build_reply(info: dict, chat) -> str:
         if area and not info.get("postcode"):
             area.match = "district"
     customer_text = " ".join(t for who, t in chat if who == "Customer")
-    lead = Lead(info.get("first_name") or "there", "Facebook", pc, "", customer_text=customer_text,
+    name = info.get("first_name") or "there"
+    lead = Lead(name, "Facebook", pc, "", customer_text=customer_text,
                 frequency_weeks=info.get("frequency_weeks"))
     reply = reply_only_text(lead, quote, area)
     if not quote:
@@ -169,7 +261,16 @@ async def build_reply(info: dict, chat) -> str:
     day = area.day.strftime("%a %-d %b") if area else "no day found"
     where = info.get("postcode") or (f"{info['town']} ({pc})" if pc else info.get("town")) or "no postcode"
     subject = f"New lead: {lead.first_name}, {where} - {price} - {day}"
-    return reply, subject
+    prop = " ".join(str(x) for x in (f"{info['bedrooms']}-bed" if info.get("bedrooms") else "",
+                                     info.get("house_type") or "", "with conservatory" if info.get("conservatory") else "",
+                                     "with extension" if info.get("extension") else "") if x).strip()
+    convo = {"sure": bool(quote and area),
+             "name": name if name != "there" else None, "property": prop,
+             "four": quote.four_weekly if quote else None, "eight": quote.eight_weekly if quote else None,
+             "frequency": info.get("frequency_weeks"),
+             "day_text": nice_day(area.day) if area else None, "day_short": day if area else None,
+             "postcode": info.get("postcode")}
+    return reply, subject, convo
 
 
 # ---------- CleanRound one-time sign-in ----------
@@ -258,7 +359,7 @@ async def leads(key: str, reprocess: bool = False):
     out = []
     for psid, ts in rows:
         status, _ = store.lead(psid)
-        if reprocess and status != "texted":
+        if reprocess and status in (None, "waiting", "retry"):
             store.set_lead(psid, "retry", {})
             try:
                 await handle_chat(psid, force=True)
@@ -280,8 +381,69 @@ async def test_lead(key: str, msg: str):
         return PlainTextResponse(f"CleanRound is not connected yet: open /cleanround/connect?key=... first.\n{st}",
                                  status_code=409)
     info = await asyncio.to_thread(extract, [("Customer", msg)], "Test")
-    reply, subject = await build_reply(info, [("Customer", msg)])
-    return PlainTextResponse(subject + "\n\n" + reply)
+    reply, subject, convo = await build_reply(info, [("Customer", msg)])
+    would = "the bot would send this itself" if convo["sure"] else "this would be emailed to Jack"
+    return PlainTextResponse(f"{subject}\n({would}; bot replies are {'ON' if bot_on() else 'OFF'})\n\n{reply}")
+
+
+@app.get("/autoreply")
+def autoreply(key: str, on: bool | None = None):
+    """Admin switch: /autoreply?key=...&on=true (or false). Without on=, shows the current setting."""
+    _admin(key)
+    if on is not None:
+        store.kv_set("bot_replies", "on" if on else "off")
+    return {"bot_replies": "on" if bot_on() else "off"}
+
+
+# ---------- Jack approves a booking (link in the booking email) ----------
+def _page(title: str, body: str = "", status: int = 200) -> HTMLResponse:
+    return HTMLResponse("<!doctype html><meta name=viewport content='width=device-width,initial-scale=1'>"
+                        "<body style='font-family:system-ui;max-width:32rem;margin:2rem auto;padding:0 1rem'>"
+                        f"<h2>{title}</h2>{body}</body>", status_code=status)
+
+
+@app.get("/approve/{token}")
+def approve_page(token: str):
+    psid = store.kv_get(f"approve:{token}")
+    if not psid:
+        return _page("This link isn't valid any more.", status=404)
+    status, st = store.lead(psid)
+    if status != "awaiting_approval":
+        return _page("Nothing to approve", f"<p>This booking is already {html.escape(str(status))}.</p>")
+    rows = "".join(f"<p><b>{k}:</b> {html.escape(str(st.get(f) or '-'))}</p>" for k, f in (
+        ("Name", "name"), ("Address", "address"), ("Mobile", "mobile"), ("Property", "property"),
+        ("Every", "frequency"), ("First clean", "day_text")))
+    # A button (POST) rather than the link itself, so email link scanners can't approve by visiting.
+    return _page("Approve this booking?", rows +
+                 "<form method=post><button style='font-size:1.2rem;padding:.7rem 1.4rem'>"
+                 "Approve and send confirmation</button></form>"
+                 "<p>To change anything, reply to them in Messenger yourself instead.</p>")
+
+
+@app.post("/approve/{token}")
+async def approve(token: str):
+    psid = store.kv_get(f"approve:{token}")
+    if not psid:
+        return _page("This link isn't valid any more.", status=404)
+    status, st = store.lead(psid)
+    if status != "awaiting_approval":
+        return _page("Nothing to approve", f"<p>This booking is already {html.escape(str(status))}.</p>")
+    if time.time() - store.last_customer_ts(psid) > 23.5 * 3600:
+        store.set_lead(psid, "handed_to_jack", st)
+        return _page("Please message them yourself",
+                     "<p>It's been over 24 hours since they last messaged, so Facebook won't let the "
+                     "bot send the confirmation. Send it from Messenger instead.</p>")
+    customer_text = " ".join(t for w, t in store.chat(psid) if w == "Customer")
+    try:
+        await bot_say(psid, confirmation(st, customer_text))
+    except meta.SendError as e:
+        return _page("Couldn't send the confirmation", f"<p>{html.escape(str(e))}</p>"
+                     "<p>Please confirm with them in Messenger.</p>", status=502)
+    store.set_lead(psid, "booked", st)
+    store.kv_set(f"approve:{token}", "")
+    _note(psid, "booked: Jack approved")
+    return _page("Booked ✅", "<p>The confirmation has been sent. Remember to add them to CleanRound "
+                 "and send your payment link.</p>")
 
 
 # ---------- Leads that never gave full details ----------
@@ -294,6 +456,13 @@ async def _sweep_waiting():
             con.execute("DELETE FROM messages WHERE ts < ?", (cutoff,))
             con.execute("DELETE FROM leads WHERE ts < ?", (cutoff,))
             rows = con.execute("SELECT psid FROM leads WHERE status='waiting'").fetchall()
+            stalled = con.execute("SELECT psid FROM leads WHERE status LIKE 'need_%' AND ts < ?",
+                                  (time.time() - STALLED_SECONDS,)).fetchall()
+        for (psid,) in stalled:
+            try:
+                await hand_to_jack(psid, store.lead(psid)[1] or {}, "they stopped replying before booking")
+            except Exception:
+                log.exception("stalled hand-over failed")
         for (psid,) in rows:
             _, data = store.lead(psid)
             if time.time() - (data or {}).get("_first", time.time()) >= GIVE_UP_WAITING_SECONDS:

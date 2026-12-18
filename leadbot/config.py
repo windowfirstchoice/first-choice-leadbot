@@ -17,6 +17,10 @@ META_VERIFY_TOKEN = env("META_VERIFY_TOKEN", "")
 META_APP_SECRET = env("META_APP_SECRET", "")
 META_PAGE_TOKEN = env("META_PAGE_TOKEN", "")
 META_PAGE_ID = env("META_PAGE_ID", "")
+META_APP_ID = env("META_APP_ID", "1676866640851193")   # not secret: marks the bot's own sent messages
+
+# Step 2: the bot replies to customers itself. Off unless BOT_REPLIES=on (or switched on at /autoreply).
+BOT_REPLIES = env("BOT_REPLIES", "off").lower() == "on"
 
 # CleanRound (Settings -> AI App Connections -> Connector URL)
 CLEANROUND_MCP_URL = env("CLEANROUND_MCP_URL", "")
