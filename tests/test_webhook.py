@@ -10,8 +10,9 @@ sent = []
 A.DEBOUNCE_SECONDS = 0
 A.email_jack = lambda subject, body, said="": sent.append(subject + "\n\n" + body)
 A.meta.first_name = lambda psid: "Sarah"
-async def fake_visits(): return VISITS
-A.cleanround.upcoming_visits = fake_visits
+from leadbot.area import next_day_near as _ndn
+async def fake_area(pc): return _ndn(pc, VISITS)
+A.cleanround.next_day_near = fake_area
 def fake_extract(chat, name):
     t = " ".join(x for _, x in chat).lower()
     if "skip" in t:

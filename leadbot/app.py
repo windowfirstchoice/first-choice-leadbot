@@ -11,7 +11,6 @@ from fastapi import BackgroundTasks, FastAPI, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse
 
 from . import cleanround, config, meta, store
-from .area import next_day_near
 from .compose import Lead, reply_only_text
 from .extract import extract
 from .pricing import quote_windows
@@ -110,7 +109,7 @@ async def build_reply(info: dict, chat) -> str:
     pc = info.get("postcode") or TOWN_DISTRICT.get((info.get("town") or "").lower().strip(), "")
     area = None
     if pc:
-        area = next_day_near(pc if " " in pc or len(pc) > 4 else f"{pc} 0", await cleanround.upcoming_visits())
+        area = await cleanround.next_day_near(pc if " " in pc or len(pc) > 4 else f"{pc} 0")
         if area and not info.get("postcode"):
             area.match = "district"
     customer_text = " ".join(t for who, t in chat if who == "Customer")
@@ -186,19 +185,14 @@ def diag(key: str):
     return out
 
 
-@app.get("/schedule")
-async def schedule(key: str, refresh: bool = False):
-    """Admin check: how many upcoming visits were read from CleanRound, per day (postcode sectors only)."""
+@app.get("/area")
+async def area_check(key: str, postcode: str):
+    """Admin check: Jack's next day near a postcode, and what the lookup saw (no customer details)."""
     _admin(key)
-    from collections import Counter
-    from .area import split_postcode
-    if refresh:
-        cleanround._cache["at"] = 0
-    visits = await cleanround.upcoming_visits()
-    per_day = {}
-    for v in visits:
-        per_day.setdefault(v.day.isoformat(), Counter())[split_postcode(v.postcode)[1]] += 1
-    return {"last_read": cleanround.LAST_FETCH, "days": {d: dict(c) for d, c in sorted(per_day.items())}}
+    m = await cleanround.next_day_near(postcode)
+    return {"result": None if m is None else {"day": m.day.isoformat(), "match": m.match,
+                                              "customers_due_that_day": m.jobs_nearby},
+            "lookup": cleanround.LAST_FETCH}
 
 
 @app.get("/test")

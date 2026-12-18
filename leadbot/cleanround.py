@@ -201,3 +201,68 @@ async def upcoming_visits() -> list[Visit]:
             _cache["visits"], _cache["at"] = visits, time.time()
         return visits
     return _cache["visits"]
+
+
+# ---------- Read-only area lookup (works without the bookings/routes permission) ----------
+SAMPLE_CUSTOMERS = 15
+
+
+async def _tool(session, name: str, args: dict) -> dict:
+    """Call a read tool, waiting and retrying if CleanRound says to slow down."""
+    data = {}
+    for _ in range(4):
+        data = _parse(await session.call_tool(name, args))
+        wait = _retry_after(data) if "error" in data else None
+        if wait is None:
+            return data
+        await asyncio.sleep(wait)
+    return data
+
+
+async def _upcoming_dates_for(session, customer_id: str, today: date) -> list[date]:
+    data = await _tool(session, "get_customer_profile", {"customerId": customer_id})
+    days = set()
+    for v in data.get("recentVisits") or []:
+        sd = v.get("scheduledDate") or v.get("dueDate")
+        if v.get("status") == "scheduled" and sd:
+            days.add(date.fromisoformat(sd[:10]))
+    if not days:
+        for j in data.get("jobs") or []:
+            if j.get("status") == "active" and j.get("nextDueDate"):
+                days.add(date.fromisoformat(j["nextDueDate"][:10]))
+    return [d for d in days if d > today]
+
+
+async def next_day_near(postcode: str):
+    """Jack's next working day near this postcode, from his active customers there.
+
+    Uses only read tools: query_customers (by postcode sector, then district) and
+    get_customer_profile (their next scheduled visit). Customer details are not kept.
+    """
+    from collections import Counter
+    from .area import AreaMatch, split_postcode
+    district, sector = split_postcode(postcode)
+    if not district:
+        return None
+    today = date.today()
+    report = {"postcode": postcode, "levels": []}
+    async with httpx2.AsyncClient(auth=_auth(), timeout=60) as http:
+        async with streamable_http_client(config.CLEANROUND_MCP_URL, http_client=http) as streams:
+            async with ClientSession(streams[0], streams[1]) as session:
+                await session.initialize()
+                for level, prefix in (("sector", sector), ("district", district + " ")):
+                    q = await _tool(session, "query_customers", {
+                        "postcodePrefix": prefix, "status": ["active"], "limit": SAMPLE_CUSTOMERS}))
+                    ids = (q.get("customerIds") or [])[:SAMPLE_CUSTOMERS]
+                    counts = Counter()
+                    for cid in ids:
+                        for d in await _upcoming_dates_for(session, cid, today):
+                            counts[d] += 1
+                    report["levels"].append({"level": level, "customers_in_area": q.get("count"),
+                                             "checked": len(ids), "error": q.get("error")})
+                    if counts:
+                        day = min(counts)
+                        LAST_FETCH.clear(); LAST_FETCH.update(report)
+                        return AreaMatch(day, level, counts[day], [])
+    LAST_FETCH.clear(); LAST_FETCH.update(report)
+    return None
