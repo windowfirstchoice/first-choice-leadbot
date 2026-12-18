@@ -147,6 +147,33 @@ async def cr_callback(code: str, state: str | None = None):
     return HTMLResponse("<h2>CleanRound connected. You can close this page.</h2>")
 
 
+@app.get("/diag")
+def diag(key: str):
+    """Admin check of the Claude key without revealing it."""
+    _admin(key)
+    import os
+    import httpx
+    from .extract import _client, claude_key
+    k = claude_key()
+    raw = os.environ.get("ANTHROPIC_API_KEY") or ""
+    out = {
+        "key_start": k[:10], "key_length": len(k),
+        "had_spaces_or_newlines": raw != k,
+        "auth_header_sent": sorted(_client.auth_headers.keys()),
+        "other_anthropic_env_set": sorted(n for n in os.environ
+                                          if n.startswith("ANTHROPIC_") and n != "ANTHROPIC_API_KEY"),
+    }
+    for label, headers in (("x-api-key", {"x-api-key": k}), ("bearer", {"Authorization": f"Bearer {k}"})):
+        try:
+            r = httpx.get("https://api.anthropic.com/v1/models",
+                          headers={**headers, "anthropic-version": "2023-06-01"}, timeout=20)
+            out[f"models_call_{label}"] = {"status": r.status_code,
+                                           "error": (r.json().get("error") if not r.is_success else None)}
+        except Exception as e:
+            out[f"models_call_{label}"] = {"exception": type(e).__name__}
+    return out
+
+
 @app.get("/test")
 async def test_lead(key: str, msg: str):
     """Admin check: /test?key=...&msg=3 bed semi DN16 3 how much? Returns the text Jack would get."""
