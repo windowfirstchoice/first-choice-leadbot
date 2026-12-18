@@ -97,3 +97,11 @@ assert len(sent) == n and len(emails) == e + 1
 assert c.get("/autoreply", params={"key": "k", "on": "false"}).json() == {"bot_replies": "off"}
 n = len(sent); post("u5", "r1", "Price for 3 bed semi DN16 3ZZ?"); assert len(sent) == n
 print("CONVO TEST PASSED")
+
+# Reset a chat (testing from Jack's own account): it starts fresh.
+ref = A._ref("u3")
+assert c.get("/reset", params={"key": "k", "chat": ref}).json() == {"chats_reset": 1}
+assert c.get("/reset", params={"key": "bad", "chat": ref}).status_code == 403
+c.get("/autoreply", params={"key": "k", "on": "true"})
+n = len(sent); post("u3", "p9", "Price for 3 bed semi DN16 3ZZ?"); assert len(sent) == n + 1
+print("RESET TEST PASSED")

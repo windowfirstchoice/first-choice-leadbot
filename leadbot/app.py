@@ -386,6 +386,22 @@ async def test_lead(key: str, msg: str):
     return PlainTextResponse(f"{subject}\n({would}; bot replies are {'ON' if bot_on() else 'OFF'})\n\n{reply}")
 
 
+@app.get("/reset")
+def reset_chat(key: str, chat: str):
+    """Admin: forget one chat completely (its messages and lead status), so it starts fresh.
+    chat = the short reference shown on /leads. For testing from Jack's own account."""
+    _admin(key)
+    from contextlib import closing
+    with closing(store.db()) as con, con:
+        psids = [p for (p,) in con.execute("SELECT DISTINCT psid FROM messages UNION SELECT psid FROM leads")
+                 if _ref(p) == chat.strip()]
+        for p in psids:
+            con.execute("DELETE FROM messages WHERE psid=?", (p,))
+            con.execute("DELETE FROM leads WHERE psid=?", (p,))
+            con.execute("DELETE FROM kv WHERE k=?", (f"step:{p}",))
+    return {"chats_reset": len(psids)}
+
+
 @app.get("/autoreply")
 def autoreply(key: str, on: bool | None = None):
     """Admin switch: /autoreply?key=...&on=true (or false). Without on=, shows the current setting."""
