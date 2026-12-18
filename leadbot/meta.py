@@ -18,8 +18,8 @@ def signature_ok(body: bytes, header: str | None) -> bool:
 
 def first_name(psid: str) -> str | None:
     try:
-        r = httpx.get(f"{GRAPH}/{psid}", params={"fields": "first_name",
-                                                 "access_token": config.META_PAGE_TOKEN}, timeout=15)
+        r = httpx.get(f"{GRAPH}/{psid}", params={"fields": "first_name"},
+                      headers={"Authorization": f"Bearer {config.META_PAGE_TOKEN}"}, timeout=15)
         return r.json().get("first_name") if r.is_success else None
     except httpx.HTTPError:
         return None

@@ -16,7 +16,23 @@ from .extract import extract
 from .pricing import quote_windows
 from .mailer import email_jack
 
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+for _noisy in ("httpx", "httpx2", "httpcore", "mcp"):   # these log full URLs, which can carry tokens
+    logging.getLogger(_noisy).setLevel(logging.WARNING)
 log = logging.getLogger("leadbot")
+
+
+def _ref(psid: str) -> str:
+    """Short, non-identifying reference for a chat in logs."""
+    import hashlib
+    return hashlib.sha256(psid.encode()).hexdigest()[:8]
+
+
+def _note(psid: str, step: str, **extra):
+    """Record the last step for this chat (no message text), visible on /leads."""
+    import json as _json
+    log.info("lead %s: %s %s", _ref(psid), step, extra or "")
+    store.kv_set(f"step:{psid}", _json.dumps({"step": step, "at": time.strftime("%H:%M:%S"), **extra}))
 app = FastAPI()
 
 DEBOUNCE_SECONDS = 60          # customers often send 2-3 messages in a row
@@ -28,6 +44,16 @@ AUTO_REPLY_STARTS = ("Hi thanks for getting in touch", "Thanks for messaging Fir
 TOWN_DISTRICT = {"bottesford": "DN16", "messingham": "DN17", "brigg": "DN20", "broughton": "DN20",
                  "hibaldstow": "DN20", "scawby": "DN20", "kirton in lindsey": "DN21",
                  "scunthorpe": "DN15"}
+
+
+def town_district(town: str | None) -> str:
+    t = (town or "").lower().strip()
+    if not t:
+        return ""
+    for name, district in TOWN_DISTRICT.items():
+        if t == name or t in name or name in t:
+            return district
+    return ""
 
 
 def _admin(key: str | None):
@@ -73,21 +99,31 @@ async def receive(request: Request, tasks: BackgroundTasks):
 
 
 async def handle_after_pause(psid: str, received_at: float):
+    _note(psid, "received, waiting for more messages")
     await asyncio.sleep(DEBOUNCE_SECONDS)
     try:
         await handle_chat(psid)
-    except Exception:  # keep the webhook healthy; Jack still sees the chat in his inbox
-        log.exception("lead handling failed for a chat")
+    except Exception as e:  # keep the webhook healthy; Jack still sees the chat in his inbox
+        log.exception("lead %s: handling failed", _ref(psid))
+        _note(psid, "error", error=f"{type(e).__name__}: {str(e)[:200]}")
 
 
 async def handle_chat(psid: str, force: bool = False):
     status, _ = store.lead(psid)
-    if status in ("texted", "ignored") or store.jack_has_replied(psid):
+    if status in ("texted", "ignored"):
+        _note(psid, f"skipped: already {status}")
+        return
+    if store.jack_has_replied(psid):
+        _note(psid, "skipped: Jack already replied in this chat")
         return
     chat = store.chat(psid)
     info = await asyncio.to_thread(extract, chat, await asyncio.to_thread(meta.first_name, psid))
+    _note(psid, "read by Claude", kind=info.get("kind"), service=info.get("service"),
+          house_type=info.get("house_type"), bedrooms=info.get("bedrooms"),
+          has_postcode=bool(info.get("postcode")), town=info.get("town"))
     if info.get("kind") != "new_enquiry":
         store.set_lead(psid, "ignored", info)
+        _note(psid, f"ignored: not a new enquiry ({info.get('kind')})")
         return
     have_area = bool(info.get("postcode") or info.get("town"))
     have_property = info.get("house_type") not in (None, "unknown")
@@ -95,11 +131,13 @@ async def handle_chat(psid: str, force: bool = False):
     started = first_seen.get("_first", time.time())
     if not (have_area and have_property) and not force and time.time() - started < GIVE_UP_WAITING_SECONDS:
         store.set_lead(psid, "waiting", {**info, "_first": started})
+        _note(psid, "waiting for postcode/town or property type (emails anyway after 15 min)")
         return
     text, subject = await build_reply(info, chat)
     customer_said = "\n".join(t for who, t in chat if who == "Customer")
     await asyncio.to_thread(email_jack, subject, text, customer_said)
     store.set_lead(psid, "texted", info)
+    _note(psid, "emailed to Jack", subject_has_day="no day found" not in subject)
 
 
 async def build_reply(info: dict, chat) -> str:
@@ -107,7 +145,7 @@ async def build_reply(info: dict, chat) -> str:
     if info.get("service") in ("windows", "unknown") and info.get("bedrooms"):
         quote = quote_windows(info.get("house_type", ""), info["bedrooms"],
                               info.get("conservatory", False), info.get("extension", False))
-    pc = info.get("postcode") or TOWN_DISTRICT.get((info.get("town") or "").lower().strip(), "")
+    pc = info.get("postcode") or town_district(info.get("town"))
     area = None
     if pc:
         area = await cleanround.next_day_near(pc if " " in pc or len(pc) > 4 else f"{pc} 0")
@@ -194,6 +232,31 @@ async def area_check(key: str, postcode: str):
     return {"result": None if m is None else {"day": m.day.isoformat(), "match": m.match,
                                               "customers_due_that_day": m.jobs_nearby},
             "lookup": cleanround.LAST_FETCH}
+
+
+@app.get("/leads")
+async def leads(key: str, reprocess: bool = False):
+    """Admin check: the last 10 chats and what happened (no names or message text).
+    reprocess=true runs any chat that wasn't emailed through again, straight away."""
+    _admin(key)
+    import json as _json
+    from contextlib import closing
+    with closing(store.db()) as con:
+        rows = con.execute("SELECT psid, MAX(ts) FROM messages GROUP BY psid ORDER BY MAX(ts) DESC LIMIT 10").fetchall()
+    out = []
+    for psid, ts in rows:
+        status, _ = store.lead(psid)
+        if reprocess and status != "texted":
+            store.set_lead(psid, "retry", {})
+            try:
+                await handle_chat(psid, force=True)
+            except Exception as e:
+                _note(psid, "error", error=f"{type(e).__name__}: {str(e)[:200]}")
+            status, _ = store.lead(psid)
+        step = store.kv_get(f"step:{psid}")
+        out.append({"chat": _ref(psid), "last_message": time.strftime("%Y-%m-%d %H:%M", time.gmtime(ts)),
+                    "status": status, "last_step": _json.loads(step) if step else None})
+    return out
 
 
 @app.get("/test")
