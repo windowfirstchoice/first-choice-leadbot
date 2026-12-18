@@ -41,9 +41,12 @@ RETENTION_DAYS = 90  # after 15 min, text Jack with whatever we have
 AUTO_REPLY_STARTS = ("Hi thanks for getting in touch", "Thanks for messaging First Choice")
 
 # Rough postcode districts for towns Jack covers (used when a lead gives a town, not a postcode).
-TOWN_DISTRICT = {"bottesford": "DN16", "messingham": "DN17", "brigg": "DN20", "broughton": "DN20",
-                 "hibaldstow": "DN20", "scawby": "DN20", "kirton in lindsey": "DN21",
-                 "scunthorpe": "DN15"}
+# Specific places first: "Ashby, Scunthorpe" must match Ashby, not Scunthorpe.
+TOWN_DISTRICT = {"ashby": "DN16", "bottesford": "DN16", "brumby": "DN16", "frodingham": "DN16",
+                 "yaddlethorpe": "DN17", "westcliff": "DN17", "messingham": "DN17",
+                 "burringham": "DN17", "crosby": "DN15", "gunness": "DN15", "winterton": "DN15",
+                 "brigg": "DN20", "broughton": "DN20", "hibaldstow": "DN20", "scawby": "DN20",
+                 "kirton in lindsey": "DN21", "scunthorpe": "DN15"}
 
 
 def town_district(town: str | None) -> str:
@@ -51,7 +54,7 @@ def town_district(town: str | None) -> str:
     if not t:
         return ""
     for name, district in TOWN_DISTRICT.items():
-        if t == name or t in name or name in t:
+        if t == name or name in t or (len(t) >= 4 and t in name):
             return district
     return ""
 
@@ -152,11 +155,20 @@ async def build_reply(info: dict, chat) -> str:
         if area and not info.get("postcode"):
             area.match = "district"
     customer_text = " ".join(t for who, t in chat if who == "Customer")
-    lead = Lead(info.get("first_name") or "there", "Facebook", pc, "", customer_text=customer_text)
+    lead = Lead(info.get("first_name") or "there", "Facebook", pc, "", customer_text=customer_text,
+                frequency_weeks=info.get("frequency_weeks"))
     reply = reply_only_text(lead, quote, area)
-    price = f"£{quote.four_weekly}/£{quote.eight_weekly}" if quote else "needs pricing"
+    if not quote:
+        price = "needs pricing"
+    elif info.get("frequency_weeks") == 8:
+        price = f"£{quote.eight_weekly} 8-wkly"
+    elif info.get("frequency_weeks") == 4:
+        price = f"£{quote.four_weekly} 4-wkly"
+    else:
+        price = f"£{quote.four_weekly}/£{quote.eight_weekly}"
     day = area.day.strftime("%a %-d %b") if area else "no day found"
-    subject = f"New lead: {lead.first_name}, {pc or 'no postcode'} - {price} - {day}"
+    where = info.get("postcode") or (f"{info['town']} ({pc})" if pc else info.get("town")) or "no postcode"
+    subject = f"New lead: {lead.first_name}, {where} - {price} - {day}"
     return reply, subject
 
 

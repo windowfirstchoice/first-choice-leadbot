@@ -32,11 +32,11 @@ class Quote:
     eight_weekly: int
     extras: list
 
-    def lines(self):
-        return [
-            f"4 weekly window cleaning £{self.four_weekly}",
-            f"8 weekly window cleaning £{self.eight_weekly}",
-        ]
+    def lines(self, frequency_weeks=None):
+        four = f"4 weekly window cleaning £{self.four_weekly}"
+        eight = f"8 weekly window cleaning £{self.eight_weekly}"
+        # Lead with the frequency the customer asked for.
+        return [eight, four] if frequency_weeks == 8 else [four, eight]
 
 
 def quote_windows(house_type: str, bedrooms: int,

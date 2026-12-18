@@ -31,6 +31,7 @@ class Lead:
     wants: str = "windows"
     customer_text: str = ""
     missing: list = field(default_factory=lambda: ["full address", "mobile number"])
+    frequency_weeks: Optional[int] = None
 
 
 def customer_used_smiley(text: str) -> bool:
@@ -41,7 +42,7 @@ def draft_reply(lead: Lead, quote: Optional[Quote], area: Optional[AreaMatch]) -
     lines = [f"Hi {lead.first_name}, it's Jack from First Choice Windows And Gutters "
              f"thanks for your enquiry! 👋", ""]
     if quote:
-        lines += quote.lines()
+        lines += quote.lines(lead.frequency_weeks)
         if quote.extras:
             lines.append(f"(includes your {' and '.join(quote.extras)})")
         lines += ["", "Included in the price is your doors, frames and sills ✅", ""]

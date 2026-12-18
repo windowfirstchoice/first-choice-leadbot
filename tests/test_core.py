@@ -73,3 +73,19 @@ if __name__ == "__main__":
     print("\nSHORT TEXT (%d text%s):\n%s" % (sms_segments(t), "s" if sms_segments(t) > 1 else "", t))
     open("/mnt/project-files/enquiry-bot/sample-lead-page.html", "w").write(render_page(lead, quote_windows("semi", 3, True), next_day_near(lead.postcode, VISITS)))
     print("\nALL TESTS PASSED")
+
+
+def test_town_matching_ashby():
+    from leadbot.app import town_district
+    assert town_district("Ashby") == "DN16"
+    assert town_district("Ashby, Scunthorpe") == "DN16"
+    assert town_district("Kirton") == "DN21"
+    assert town_district("Scunthorpe") == "DN15"
+    assert town_district("by") == ""
+
+
+def test_requested_frequency_leads():
+    from leadbot.pricing import quote_windows
+    q = quote_windows("semi", 3)
+    assert q.lines(8)[0].startswith("8 weekly")
+    assert q.lines()[0].startswith("4 weekly")
