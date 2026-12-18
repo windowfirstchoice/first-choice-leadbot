@@ -252,7 +252,7 @@ async def next_day_near(postcode: str):
                 await session.initialize()
                 for level, prefix in (("sector", sector), ("district", district + " ")):
                     q = await _tool(session, "query_customers", {
-                        "postcodePrefix": prefix, "status": ["active"], "limit": SAMPLE_CUSTOMERS}))
+                        "postcodePrefix": prefix, "status": ["active"], "limit": SAMPLE_CUSTOMERS})
                     ids = (q.get("customerIds") or [])[:SAMPLE_CUSTOMERS]
                     counts = Counter()
                     for cid in ids:
