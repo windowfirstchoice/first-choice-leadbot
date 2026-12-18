@@ -55,8 +55,8 @@ class SignIn:
     async def callback_handler(self) -> AuthorizationCodeResult:
         if self.code is None:
             raise RuntimeError("CleanRound is not connected: open /cleanround/connect?key=... to sign in")
-        code, state = await asyncio.wait_for(self.code, timeout=600)
-        return AuthorizationCodeResult(code=code, state=state)
+        code, state, iss = await asyncio.wait_for(self.code, timeout=600)
+        return AuthorizationCodeResult(code=code, state=state, iss=iss)
 
 
 SIGN_IN = SignIn()

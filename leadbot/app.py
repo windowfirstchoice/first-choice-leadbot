@@ -140,11 +140,11 @@ async def cr_connect(key: str):
 
 
 @app.get("/cleanround/callback")
-async def cr_callback(code: str, state: str | None = None):
+async def cr_callback(code: str, state: str | None = None, iss: str | None = None):
     fut = cleanround.SIGN_IN.code
     if fut is None or fut.done():
         return HTMLResponse("<h2>No sign-in in progress. Open /cleanround/connect again.</h2>", status_code=409)
-    fut.set_result((code, state))
+    fut.set_result((code, state, iss))
     task = cleanround.CONNECT_TASK["task"]
     try:
         await asyncio.wait_for(asyncio.shield(task), timeout=90)   # finish token exchange + first call
