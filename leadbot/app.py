@@ -186,6 +186,21 @@ def diag(key: str):
     return out
 
 
+@app.get("/schedule")
+async def schedule(key: str, refresh: bool = False):
+    """Admin check: how many upcoming visits were read from CleanRound, per day (postcode sectors only)."""
+    _admin(key)
+    from collections import Counter
+    from .area import split_postcode
+    if refresh:
+        cleanround._cache["at"] = 0
+    visits = await cleanround.upcoming_visits()
+    per_day = {}
+    for v in visits:
+        per_day.setdefault(v.day.isoformat(), Counter())[split_postcode(v.postcode)[1]] += 1
+    return {"last_read": cleanround.LAST_FETCH, "days": {d: dict(c) for d, c in sorted(per_day.items())}}
+
+
 @app.get("/test")
 async def test_lead(key: str, msg: str):
     """Admin check: /test?key=...&msg=3 bed semi DN16 3 how much? Returns the text Jack would get."""
