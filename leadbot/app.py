@@ -127,8 +127,15 @@ async def build_reply(info: dict, chat) -> str:
 async def cr_connect(key: str):
     _admin(key)
     cleanround.SIGN_IN.reset()
-    asyncio.create_task(cleanround.fetch_visits(days=1))   # triggers the sign-in flow
-    url = await asyncio.wait_for(cleanround.SIGN_IN.auth_url, timeout=60)
+    asyncio.create_task(cleanround.connect())   # triggers the sign-in flow
+    try:
+        url = await asyncio.wait_for(cleanround.SIGN_IN.auth_url, timeout=60)
+    except Exception as e:
+        log.exception("CleanRound sign-in could not start")
+        return HTMLResponse(f"<h2>Could not start CleanRound sign-in</h2><p>{type(e).__name__}: "
+                            f"{str(e)[:300]}</p>", status_code=502)
+    if url is None:
+        return HTMLResponse("<h2>CleanRound is already connected.</h2>")
     return RedirectResponse(url)
 
 

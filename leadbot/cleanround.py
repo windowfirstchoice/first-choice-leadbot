@@ -7,6 +7,8 @@ Only the get_day_visits tool is used. Nothing is ever changed in CleanRound.
 import asyncio
 import json
 import time
+
+import httpx2
 from datetime import date, timedelta
 
 from mcp import ClientSession
@@ -71,16 +73,30 @@ def _auth():
     )
 
 
-async def _call(tool: str, args: dict):
-    import httpx2
+async def _call(tool: str | None, args: dict | None = None):
+    """Call one CleanRound tool. tool=None only opens the session (used to sign in)."""
     async with httpx2.AsyncClient(auth=_auth(), timeout=60) as http:
         async with streamable_http_client(config.CLEANROUND_MCP_URL, http_client=http) as streams:
             read, write = streams[0], streams[1]
             async with ClientSession(read, write) as session:
                 await session.initialize()
-                res = await session.call_tool(tool, args)
+                if tool is None:
+                    return None
+                res = await session.call_tool(tool, args or {})
                 text = "".join(getattr(c, "text", "") for c in res.content)
                 return json.loads(text)
+
+
+async def connect():
+    """Start the one-time sign-in. Any failure is passed to the waiting web page."""
+    try:
+        await _call(None)
+        if not SIGN_IN.auth_url.done():   # already signed in, no redirect needed
+            SIGN_IN.auth_url.set_result(None)
+    except Exception as e:
+        if not SIGN_IN.auth_url.done():
+            SIGN_IN.auth_url.set_exception(e)
+        raise
 
 
 def _text(v):
