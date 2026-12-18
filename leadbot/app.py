@@ -127,7 +127,7 @@ async def build_reply(info: dict, chat) -> str:
 async def cr_connect(key: str):
     _admin(key)
     cleanround.SIGN_IN.reset()
-    asyncio.create_task(cleanround.connect())   # triggers the sign-in flow
+    cleanround.CONNECT_TASK["task"] = asyncio.create_task(cleanround.connect())  # starts sign-in
     try:
         url = await asyncio.wait_for(cleanround.SIGN_IN.auth_url, timeout=60)
     except Exception as e:
@@ -142,9 +142,20 @@ async def cr_connect(key: str):
 @app.get("/cleanround/callback")
 async def cr_callback(code: str, state: str | None = None):
     fut = cleanround.SIGN_IN.code
-    if fut and not fut.done():
-        fut.set_result((code, state))
-    return HTMLResponse("<h2>CleanRound connected. You can close this page.</h2>")
+    if fut is None or fut.done():
+        return HTMLResponse("<h2>No sign-in in progress. Open /cleanround/connect again.</h2>", status_code=409)
+    fut.set_result((code, state))
+    task = cleanround.CONNECT_TASK["task"]
+    try:
+        await asyncio.wait_for(asyncio.shield(task), timeout=90)   # finish token exchange + first call
+    except Exception as e:
+        log.exception("CleanRound sign-in did not finish")
+        return HTMLResponse(f"<h2>CleanRound sign-in failed</h2><p>{type(e).__name__}: {str(e)[:300]}</p>",
+                            status_code=502)
+    st = cleanround.status()
+    if not st["cleanround_tokens_saved"]:
+        return HTMLResponse("<h2>Sign-in finished but no tokens were saved.</h2>", status_code=502)
+    return HTMLResponse("<h2>CleanRound connected and saved. You can close this page.</h2>")
 
 
 @app.get("/diag")
@@ -160,6 +171,7 @@ def diag(key: str):
         "key_start": k[:10], "key_length": len(k),
         "had_spaces_or_newlines": raw != k,
         "auth_header_sent": sorted(_client.auth_headers.keys()),
+        **cleanround.status(),
         "other_anthropic_env_set": sorted(n for n in os.environ
                                           if n.startswith("ANTHROPIC_") and n != "ANTHROPIC_API_KEY"),
     }
@@ -178,6 +190,10 @@ def diag(key: str):
 async def test_lead(key: str, msg: str):
     """Admin check: /test?key=...&msg=3 bed semi DN16 3 how much? Returns the text Jack would get."""
     _admin(key)
+    st = cleanround.status()
+    if not st["cleanround_tokens_saved"]:
+        return PlainTextResponse(f"CleanRound is not connected yet: open /cleanround/connect?key=... first.\n{st}",
+                                 status_code=409)
     info = await asyncio.to_thread(extract, [("Customer", msg)], "Test")
     reply, subject = await build_reply(info, [("Customer", msg)])
     return PlainTextResponse(subject + "\n\n" + reply)

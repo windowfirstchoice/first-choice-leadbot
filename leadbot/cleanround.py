@@ -48,14 +48,28 @@ class SignIn:
         self.auth_url, self.code = loop.create_future(), loop.create_future()
 
     async def redirect_handler(self, url: str):
+        if self.auth_url is None or self.auth_url.done():
+            raise RuntimeError("CleanRound is not connected: open /cleanround/connect?key=... to sign in")
         self.auth_url.set_result(url)
 
     async def callback_handler(self) -> AuthorizationCodeResult:
+        if self.code is None:
+            raise RuntimeError("CleanRound is not connected: open /cleanround/connect?key=... to sign in")
         code, state = await asyncio.wait_for(self.code, timeout=600)
         return AuthorizationCodeResult(code=code, state=state)
 
 
 SIGN_IN = SignIn()
+CONNECT_TASK: dict = {"task": None}   # strong reference so the sign-in task can't be dropped
+
+
+def status() -> dict:
+    """Is CleanRound connected? (Never shows the tokens.)"""
+    import os
+    tok = store.kv_get("cr_tokens")
+    return {"cleanround_tokens_saved": bool(tok), "cleanround_client_registered": bool(store.kv_get("cr_client")),
+            "db_path": config.DB_PATH,
+            "db_on_persistent_disk": os.path.ismount(os.path.dirname(os.path.abspath(config.DB_PATH)))}
 
 
 def _auth():
