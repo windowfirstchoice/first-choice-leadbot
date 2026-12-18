@@ -1,0 +1,170 @@
+"""Web service: receives Facebook Page messages, emails Jack a ready-to-send reply for new leads.
+
+Step 1 (now): nothing is sent to customers. Jack gets one email per new lead with the reply
+to copy into Messenger. Existing customers and chats Jack has already answered are left alone.
+"""
+import asyncio
+import logging
+import time
+
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Request, Response
+from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse
+
+from . import cleanround, config, meta, store
+from .area import next_day_near
+from .compose import Lead, reply_only_text
+from .extract import extract
+from .pricing import quote_windows
+from .mailer import email_jack
+
+log = logging.getLogger("leadbot")
+app = FastAPI()
+
+DEBOUNCE_SECONDS = 60          # customers often send 2-3 messages in a row
+GIVE_UP_WAITING_SECONDS = 900  # after 15 min, text Jack with whatever we have
+AUTO_REPLY_STARTS = ("Hi thanks for getting in touch", "Thanks for messaging First Choice")
+
+# Rough postcode districts for towns Jack covers (used when a lead gives a town, not a postcode).
+TOWN_DISTRICT = {"bottesford": "DN16", "messingham": "DN17", "brigg": "DN20", "broughton": "DN20",
+                 "hibaldstow": "DN20", "scawby": "DN20", "kirton in lindsey": "DN21",
+                 "scunthorpe": "DN15"}
+
+
+def _admin(key: str | None):
+    if not config.ADMIN_KEY or key != config.ADMIN_KEY:
+        raise HTTPException(403)
+
+
+@app.get("/health")
+def health():
+    return {"ok": True}
+
+
+# ---------- Facebook webhook ----------
+@app.get("/webhook")
+def verify(request: Request):
+    q = request.query_params
+    if q.get("hub.mode") == "subscribe" and q.get("hub.verify_token") == config.META_VERIFY_TOKEN:
+        return PlainTextResponse(q.get("hub.challenge", ""))
+    raise HTTPException(403)
+
+
+@app.post("/webhook")
+async def receive(request: Request, tasks: BackgroundTasks):
+    body = await request.body()
+    if not meta.signature_ok(body, request.headers.get("X-Hub-Signature-256")):
+        raise HTTPException(403)
+    data = await request.json()
+    for entry in data.get("entry", []):
+        for ev in entry.get("messaging", []):
+            msg = ev.get("message") or {}
+            if not msg.get("mid"):
+                continue
+            text = msg.get("text", "")
+            if msg.get("is_echo"):                       # sent by the Page (Jack or an automation)
+                psid = ev["recipient"]["id"]
+                who = 2 if text.startswith(AUTO_REPLY_STARTS) else 1
+                store.add_message(psid, msg["mid"], who, text)
+            else:
+                psid = ev["sender"]["id"]
+                store.add_message(psid, msg["mid"], 0, text)
+                tasks.add_task(handle_after_pause, psid, time.time())
+    return Response(status_code=200)
+
+
+async def handle_after_pause(psid: str, received_at: float):
+    await asyncio.sleep(DEBOUNCE_SECONDS)
+    try:
+        await handle_chat(psid)
+    except Exception:  # keep the webhook healthy; Jack still sees the chat in his inbox
+        log.exception("lead handling failed for a chat")
+
+
+async def handle_chat(psid: str, force: bool = False):
+    status, _ = store.lead(psid)
+    if status in ("texted", "ignored") or store.jack_has_replied(psid):
+        return
+    chat = store.chat(psid)
+    info = await asyncio.to_thread(extract, chat, await asyncio.to_thread(meta.first_name, psid))
+    if info.get("kind") != "new_enquiry":
+        store.set_lead(psid, "ignored", info)
+        return
+    have_area = bool(info.get("postcode") or info.get("town"))
+    have_property = info.get("house_type") not in (None, "unknown")
+    first_seen = store.lead(psid)[1] or {}
+    started = first_seen.get("_first", time.time())
+    if not (have_area and have_property) and not force and time.time() - started < GIVE_UP_WAITING_SECONDS:
+        store.set_lead(psid, "waiting", {**info, "_first": started})
+        return
+    text, subject = await build_reply(info, chat)
+    customer_said = "\n".join(t for who, t in chat if who == "Customer")
+    await asyncio.to_thread(email_jack, subject, text, customer_said)
+    store.set_lead(psid, "texted", info)
+
+
+async def build_reply(info: dict, chat) -> str:
+    quote = None
+    if info.get("service") in ("windows", "unknown") and info.get("bedrooms"):
+        quote = quote_windows(info.get("house_type", ""), info["bedrooms"],
+                              info.get("conservatory", False), info.get("extension", False))
+    pc = info.get("postcode") or TOWN_DISTRICT.get((info.get("town") or "").lower().strip(), "")
+    area = None
+    if pc:
+        area = next_day_near(pc if " " in pc or len(pc) > 4 else f"{pc} 0", await cleanround.upcoming_visits())
+        if area and not info.get("postcode"):
+            area.match = "district"
+    customer_text = " ".join(t for who, t in chat if who == "Customer")
+    lead = Lead(info.get("first_name") or "there", "Facebook", pc, "", customer_text=customer_text)
+    reply = reply_only_text(lead, quote, area)
+    price = f"£{quote.four_weekly}/£{quote.eight_weekly}" if quote else "needs pricing"
+    day = area.day.strftime("%a %-d %b") if area else "no day found"
+    subject = f"New lead: {lead.first_name}, {pc or 'no postcode'} - {price} - {day}"
+    return reply, subject
+
+
+# ---------- CleanRound one-time sign-in ----------
+@app.get("/cleanround/connect")
+async def cr_connect(key: str):
+    _admin(key)
+    cleanround.SIGN_IN.reset()
+    asyncio.create_task(cleanround.fetch_visits(days=1))   # triggers the sign-in flow
+    url = await asyncio.wait_for(cleanround.SIGN_IN.auth_url, timeout=60)
+    return RedirectResponse(url)
+
+
+@app.get("/cleanround/callback")
+async def cr_callback(code: str, state: str | None = None):
+    fut = cleanround.SIGN_IN.code
+    if fut and not fut.done():
+        fut.set_result((code, state))
+    return HTMLResponse("<h2>CleanRound connected. You can close this page.</h2>")
+
+
+@app.get("/test")
+async def test_lead(key: str, msg: str):
+    """Admin check: /test?key=...&msg=3 bed semi DN16 3 how much? Returns the text Jack would get."""
+    _admin(key)
+    info = await asyncio.to_thread(extract, [("Customer", msg)], "Test")
+    reply, subject = await build_reply(info, [("Customer", msg)])
+    return PlainTextResponse(subject + "\n\n" + reply)
+
+
+# ---------- Leads that never gave full details ----------
+async def _sweep_waiting():
+    from contextlib import closing
+    while True:
+        await asyncio.sleep(300)
+        with closing(store.db()) as con:
+            rows = con.execute("SELECT psid FROM leads WHERE status='waiting'").fetchall()
+        for (psid,) in rows:
+            _, data = store.lead(psid)
+            if time.time() - (data or {}).get("_first", time.time()) >= GIVE_UP_WAITING_SECONDS:
+                try:
+                    await handle_chat(psid, force=True)
+                except Exception:
+                    log.exception("sweep failed for a chat")
+
+
+@app.on_event("startup")
+async def _start_sweep():
+    asyncio.create_task(_sweep_waiting())
