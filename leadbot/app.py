@@ -20,7 +20,8 @@ log = logging.getLogger("leadbot")
 app = FastAPI()
 
 DEBOUNCE_SECONDS = 60          # customers often send 2-3 messages in a row
-GIVE_UP_WAITING_SECONDS = 900  # after 15 min, text Jack with whatever we have
+GIVE_UP_WAITING_SECONDS = 900
+RETENTION_DAYS = 90  # after 15 min, text Jack with whatever we have
 AUTO_REPLY_STARTS = ("Hi thanks for getting in touch", "Thanks for messaging First Choice")
 
 # Rough postcode districts for towns Jack covers (used when a lead gives a town, not a postcode).
@@ -213,7 +214,10 @@ async def _sweep_waiting():
     from contextlib import closing
     while True:
         await asyncio.sleep(300)
-        with closing(store.db()) as con:
+        with closing(store.db()) as con, con:
+            cutoff = time.time() - RETENTION_DAYS * 86400     # keep customer messages 90 days at most
+            con.execute("DELETE FROM messages WHERE ts < ?", (cutoff,))
+            con.execute("DELETE FROM leads WHERE ts < ?", (cutoff,))
             rows = con.execute("SELECT psid FROM leads WHERE status='waiting'").fetchall()
         for (psid,) in rows:
             _, data = store.lead(psid)
