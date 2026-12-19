@@ -391,15 +391,19 @@ def reset_chat(key: str, chat: str):
     """Admin: forget one chat completely (its messages and lead status), so it starts fresh.
     chat = the short reference shown on /leads. For testing from Jack's own account."""
     _admin(key)
+    import re as _re
     from contextlib import closing
+    want = _re.sub(r"[^0-9a-f]", "", chat.lower())
     with closing(store.db()) as con, con:
-        psids = [p for (p,) in con.execute("SELECT DISTINCT psid FROM messages UNION SELECT psid FROM leads")
-                 if _ref(p) == chat.strip()]
+        all_psids = {str(p) for (p,) in con.execute("SELECT psid FROM messages")}
+        all_psids |= {str(p) for (p,) in con.execute("SELECT psid FROM leads")}
+        psids = [p for p in all_psids if want and _ref(p).startswith(want)] if len(want) >= 6 else []
         for p in psids:
-            con.execute("DELETE FROM messages WHERE psid=?", (p,))
-            con.execute("DELETE FROM leads WHERE psid=?", (p,))
+            con.execute("DELETE FROM messages WHERE CAST(psid AS TEXT)=?", (p,))
+            con.execute("DELETE FROM leads WHERE CAST(psid AS TEXT)=?", (p,))
             con.execute("DELETE FROM kv WHERE k=?", (f"step:{p}",))
-    return {"chats_reset": len(psids)}
+    return {"chats_reset": len(psids), "looked_for": want,
+            "chats_known": sorted(_ref(p) for p in all_psids)}
 
 
 @app.get("/autoreply")
