@@ -160,6 +160,12 @@ async def handle_after_pause(psid: str, received_at: float):
     except Exception as e:  # keep the webhook healthy; Jack still sees the chat in his inbox
         log.exception("lead %s: handling failed", _ref(psid))
         _note(psid, "error", error=f"{type(e).__name__}: {str(e)[:200]}")
+        try:   # never lose a lead silently: tell Jack to answer this one himself
+            status, state = store.lead(psid)
+            if status not in DONE and not store.jack_has_replied(psid):
+                await hand_to_jack(psid, state or {}, f"the bot hit an error ({type(e).__name__})")
+        except Exception:
+            log.exception("lead %s: could not email Jack about the error", _ref(psid))
 
 
 async def handle_chat(psid: str, force: bool = False):

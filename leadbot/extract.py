@@ -20,7 +20,7 @@ SCHEMA = {
         "conservatory": {"type": "boolean"},
         "extension": {"type": "boolean"},
         "first_name": {"type": ["string", "null"]},
-        "frequency_weeks": {"type": ["integer", "null"], "enum": [4, 8, None]},
+        "frequency_weeks": {"type": ["integer", "null"]},   # 4 or 8; checked in code
     },
     "required": ["kind", "service", "postcode", "town", "house_type", "bedrooms",
                  "conservatory", "extension", "first_name", "frequency_weeks"],
@@ -77,6 +77,8 @@ def extract(chat: list[tuple[str, str]], fb_first_name: str | None) -> dict:
         return {"kind": "other"}
     text = next(b.text for b in resp.content if b.type == "text")
     data = json.loads(text)
+    if data.get("frequency_weeks") not in (4, 8):
+        data["frequency_weeks"] = None
     if not data.get("first_name"):
         data["first_name"] = fb_first_name
     return data
@@ -86,7 +88,7 @@ FOLLOW_SCHEMA = {
     "type": "object",
     "properties": {
         "intent": {"type": "string", "enum": ["accept", "decline", "question", "other"]},
-        "frequency_weeks": {"type": ["integer", "null"], "enum": [4, 8, None]},
+        "frequency_weeks": {"type": ["integer", "null"]},   # 4 or 8; checked in code
         "address": {"type": ["string", "null"]},
         "mobile": {"type": ["string", "null"]},
     },
@@ -122,4 +124,7 @@ def read_followup(chat: list[tuple[str, str]]) -> dict:
     )
     if resp.stop_reason == "refusal":
         return {"intent": "question"}
-    return json.loads(next(b.text for b in resp.content if b.type == "text"))
+    data = json.loads(next(b.text for b in resp.content if b.type == "text"))
+    if data.get("frequency_weeks") not in (4, 8):
+        data["frequency_weeks"] = None
+    return data

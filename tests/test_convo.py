@@ -105,3 +105,16 @@ assert c.get("/reset", params={"key": "bad", "chat": ref}).status_code == 403
 c.get("/autoreply", params={"key": "k", "on": "true"})
 n = len(sent); post("u3", "p9", "Price for 3 bed semi DN16 3ZZ?"); assert len(sent) == n + 1
 print("RESET TEST PASSED")
+
+# Claude's structured output rejects an enum alongside a nullable type: keep schemas enum-free there.
+from leadbot.extract import SCHEMA, FOLLOW_SCHEMA
+for sch in (SCHEMA, FOLLOW_SCHEMA):
+    for name, prop in sch["properties"].items():
+        assert not (isinstance(prop.get("type"), list) and "enum" in prop), name
+
+# An error while handling a chat still reaches Jack.
+def boom(chat, name): raise RuntimeError("x")
+A.extract = boom
+e = len(emails); post("u9", "z1", "Price for 3 bed semi DN16 3ZZ?")
+assert len(emails) == e + 1 and "error" in emails[-1][0], emails[-1]
+print("SCHEMA + ERROR TEST PASSED")
